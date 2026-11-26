@@ -914,9 +914,10 @@ defmodule Explorer.Chain.SmartContract do
 
     A partially verified result doesn't update a contract verified with a full match: the
     existing contract is returned unchanged as `{:ok, smart_contract}`, as the contract ends
-    up verified anyway.
+    up verified anyway (see `update_smart_contract/3`).
 
-    On success, pending verification statuses of the address are marked as passed.
+    When the contract ends up verified with a full match, pending verification statuses of
+    the address are marked as passed.
 
     ## Parameters
     - `address_hash`: The hash of the address for the smart contract.
@@ -940,11 +941,12 @@ defmodule Explorer.Chain.SmartContract do
   def create_or_update_smart_contract(address_hash, attrs, verification_with_files?) do
     result = do_create_or_update_smart_contract(address_hash, attrs, verification_with_files?, true)
 
-    with {:ok, _} <- result do
-      # The contract is now verified through some path. Reconcile any verification-status
-      # rows for this address that were left pending (e.g. an RPC worker that raised before
-      # updating the status, or verification that completed via a path which does not write
-      # the status table). See Explorer.Chain.SmartContract.VerificationStatus.
+    with {:ok, %__MODULE__{partially_verified: partially_verified}} when partially_verified != true <- result do
+      # The contract is now verified with a full match through some path, so it can't be
+      # re-verified. Reconcile any verification-status rows for this address that are
+      # pending (e.g. verification completed via a path which does not write the status
+      # table). A partial match doesn't resolve other attempts: they may still get a full
+      # match or fail. See Explorer.Chain.SmartContract.VerificationStatus.
       VerificationStatus.set_pending_statuses_to_passed(address_hash)
     end
 
@@ -977,14 +979,8 @@ defmodule Explorer.Chain.SmartContract do
 
         {:error, %{changeset | action: :insert}}
 
-      # A partial result doesn't downgrade a full match. Such requests are rejected when
-      # accepted, but the contract could get verified with a full match concurrently (see
-      # `maybe_retry_after_concurrent_insert/5`). The attempt is still successful then, as
-      # the contract ends up verified. A full match committed after the lookup (or not yet
-      # visible on the replica) is not detected here.
-      !smart_contract.partially_verified && Map.get(attrs, :partially_verified) ->
-        {:ok, smart_contract}
-
+      # A partial result over a full match is handled by `update_smart_contract/3` on the
+      # locked row, as the lookup above may be stale.
       true ->
         update_smart_contract(attrs, attrs.external_libraries, attrs.secondary_sources)
     end
@@ -1125,13 +1121,20 @@ defmodule Explorer.Chain.SmartContract do
     Notably, it updates contract methods based on the new ABI provided: if the new ABI does not contain
     some of the previously listed methods, those methods are retained in the database.
 
+    A partially verified result doesn't downgrade a contract verified with a full match: such
+    requests are rejected when accepted, but the contract could get verified with a full match
+    concurrently. The check is made on the row locked inside the transaction, and the existing
+    contract and its sources are left unchanged. The attempt is still successful then, as the
+    contract ends up verified.
+
     ## Parameters
     - `attrs`: Attributes for the smart contract to be updated.
     - `external_libraries`: A list of external libraries associated with the contract.
     - `secondary_sources`: A list of secondary source data associated with the contract.
 
     ## Returns
-    - `{:ok, smart_contract}` on successful update.
+    - `{:ok, smart_contract}` on successful update, or with the unchanged contract verified
+      with a full match when `attrs` is a partial match.
     - `{:error, changeset}` on failure, indicating issues with the data provided for update.
   """
   @spec update_smart_contract(map(), list(), list()) :: {:ok, __MODULE__.t()} | {:error, Ecto.Changeset.t()}
@@ -1151,7 +1154,12 @@ defmodule Explorer.Chain.SmartContract do
           |> lock("FOR UPDATE")
           |> repo.one()
 
-        {:ok, smart_contract}
+        # Aborts the transaction before anything is changed (see the result handling below).
+        if smart_contract && !smart_contract.partially_verified && Map.get(attrs, :partially_verified) do
+          {:error, {:full_match_exists, smart_contract}}
+        else
+          {:ok, smart_contract}
+        end
       end)
       |> Multi.run(:delete_sources, fn repo, _ ->
         {count, _} =
@@ -1211,6 +1219,9 @@ defmodule Explorer.Chain.SmartContract do
 
     case insert_result do
       {:ok, %{smart_contract: smart_contract}} ->
+        {:ok, smart_contract}
+
+      {:error, :acquire_smart_contract, {:full_match_exists, smart_contract}, _changes_so_far} ->
         {:ok, smart_contract}
 
       {:error, failed_operation, failed_value, _changes_so_far} ->
